@@ -304,9 +304,12 @@ impl Checker {
         // Ahead of the throttle: otherwise a leftover would sit there for a
         // whole interval after the update that produced it.
         #[cfg(windows)]
-        if let Ok(exe) = std::env::current_exe().and_then(|p| p.canonicalize()) {
-            windows_remove_relocated(&exe);
-        }
+        let _ = tokio::task::spawn_blocking(|| {
+            if let Ok(exe) = std::env::current_exe().and_then(|p| p.canonicalize()) {
+                windows_remove_relocated(&exe);
+            }
+        })
+        .await;
 
         if !self.should_check() {
             return Ok(None);
