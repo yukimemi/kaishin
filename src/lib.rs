@@ -263,6 +263,8 @@ impl Checker {
     /// interval.
     ///
     /// Behaviour:
+    /// - On Windows, first deletes old executables that earlier updates moved
+    ///   aside and couldn't remove. This happens on every call, throttled or not.
     /// - Returns `Ok(None)` immediately if the check interval hasn't elapsed,
     ///   or if another process already holds the update lock (see below).
     /// - Fetches the latest release and persists the check timestamp (so the
@@ -299,6 +301,16 @@ impl Checker {
     /// spins up (and drops) its own blocking runtime, which deadlocks inside an
     /// async executor.
     pub async fn auto_update(&self) -> Result<Option<LatestRelease>> {
+        // Ahead of the throttle: otherwise a leftover would sit there for a
+        // whole interval after the update that produced it.
+        #[cfg(windows)]
+        let _ = tokio::task::spawn_blocking(|| {
+            if let Ok(exe) = std::env::current_exe().and_then(|p| p.canonicalize()) {
+                windows_remove_relocated(&exe);
+            }
+        })
+        .await;
+
         if !self.should_check() {
             return Ok(None);
         }
@@ -538,10 +550,7 @@ fn self_replace_exe(new_executable: &Path) -> Result<()> {
 /// expected).
 #[cfg(windows)]
 fn windows_temp_sibling(dir: &Path, exe: &Path, label: &str) -> PathBuf {
-    let stem = exe
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("kaishin");
+    let stem = windows_exe_stem(exe);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -552,30 +561,71 @@ fn windows_temp_sibling(dir: &Path, exe: &Path, label: &str) -> PathBuf {
     ))
 }
 
-/// Fire-and-forget: retries deleting `path` for a while, on the assumption
-/// that it's the just-renamed-aside old executable and is still open (and
-/// thus undeletable) until this process exits, which happens shortly after
-/// this function returns as part of the update-and-restart flow. Spawned
-/// with [`NoConsoleWindowExt::no_console_window`] since the deleter is
-/// `cmd.exe`, a console-subsystem binary.
+/// The name [`windows_temp_sibling`] tags its files with.
 #[cfg(windows)]
-fn windows_spawn_delete_helper(path: &Path) {
-    let _ = std::process::Command::new("cmd")
-        .arg("/c")
-        .arg(windows_delete_retry_script(path))
-        .no_console_window()
-        .spawn();
+fn windows_exe_stem(exe: &Path) -> &str {
+    exe.file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("kaishin")
 }
 
-/// Pure builder for the retry-delete one-liner, split out from
-/// [`windows_spawn_delete_helper`] so the command shape is unit-testable
-/// without actually spawning a process.
+/// Best-effort: deletes the executables that earlier updates of `exe` moved
+/// aside. Covers what [`windows_spawn_delete_helper`] gave up on because the
+/// old binary kept running. One that is still running can't be deleted, so it
+/// is simply left for a later call.
 #[cfg(windows)]
-fn windows_delete_retry_script(path: &Path) -> String {
-    let p = path.display();
-    format!(
-        "for /L %i in (1,1,50) do (del /f /q \"{p}\" >nul 2>&1 & if not exist \"{p}\" exit /b 0 & ping -n 1 127.0.0.1 >nul)"
-    )
+fn windows_remove_relocated(exe: &Path) {
+    let Some(entries) = exe.parent().and_then(|dir| std::fs::read_dir(dir).ok()) else {
+        return;
+    };
+    let prefix = format!(".{}.", windows_exe_stem(exe));
+    let is_number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    for entry in entries.flatten() {
+        // Match the whole `<pid>.<nanos>` part: the prefix alone would also
+        // claim the files of a sibling `<stem>.<something>.exe`.
+        let is_relocated = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.strip_prefix(&prefix))
+            .and_then(|name| name.strip_suffix(".__relocated__.exe"))
+            .and_then(|id| id.split_once('.'))
+            .is_some_and(|(pid, nanos)| is_number(pid) && is_number(nanos));
+        if is_relocated {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Fire-and-forget: retries deleting `path` about once a second for 50
+/// rounds, on the assumption that it's the just-renamed-aside old executable
+/// and is still open (and thus undeletable) until this process exits. If it
+/// stays open longer than that, [`windows_remove_relocated`] picks it up on a
+/// later [`Checker::auto_update`]. Spawned with
+/// [`NoConsoleWindowExt::no_console_window`] since the deleter is `cmd.exe`,
+/// a console-subsystem binary.
+#[cfg(windows)]
+fn windows_spawn_delete_helper(path: &Path) {
+    use std::os::windows::process::CommandExt as _;
+    use std::process::Stdio;
+
+    // - Delayed expansion inserts the path after cmd parses shell syntax.
+    //   Neither `%` nor `!` in the variable's value is expanded again.
+    // - The `if` needs its own parentheses, or it swallows the `ping` and the
+    //   loop spins without any delay.
+    // - `ping -n 2` waits a second between its two echoes; `-n 1` returns at once.
+    let script = "for /L %i in (1,1,50) do (del /f /q \"!KAISHIN_DELETE_PATH!\" >nul 2>&1 & (if not exist \"!KAISHIN_DELETE_PATH!\" exit /b 0) & ping -n 2 127.0.0.1 >nul)";
+    let _ = std::process::Command::new("cmd")
+        .env("KAISHIN_DELETE_PATH", path.as_os_str())
+        // `raw_arg`, because `arg` escapes the inner quotes as `\"`, which cmd
+        // doesn't understand. `/s` makes cmd strip exactly the outer pair.
+        .raw_arg(format!("/d /s /v:on /c \"{script}\""))
+        // cmd echoes every round of the loop, which would end up in this
+        // program's output whenever that is redirected.
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .no_console_window()
+        .spawn();
 }
 
 /// Best-effort: ask the GitHub CLI for its stored token. Returns `None` on
@@ -1445,16 +1495,75 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn test_windows_delete_retry_script_targets_path_without_opening_a_window() {
-        let path =
-            PathBuf::from(r"C:\Users\yukimemi\AppData\Local\Temp\.app.123.456.__relocated__.exe");
-        let script = windows_delete_retry_script(&path);
-        assert!(script.contains("del /f /q"));
-        assert!(script.contains(&path.display().to_string()));
-        // `start` (with or without `/min`) would ask cmd.exe to spawn a new
-        // process itself, defeating the point of spawning cmd.exe with
-        // `no_console_window` in the first place.
-        assert!(!script.to_lowercase().contains("start "));
+    fn test_windows_delete_helper_deletes_file_once_it_is_released() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        let dir = tempdir().unwrap();
+        let literal_dir = dir.path().join("%OS% !literal!");
+        let expanded_dir = dir.path().join("Windows_NT !literal!");
+        std::fs::create_dir(&literal_dir).unwrap();
+        std::fs::create_dir(&expanded_dir).unwrap();
+        let name = ".app.123.456.__relocated__.exe";
+        let path = literal_dir.join(name);
+        let decoy = expanded_dir.join(name);
+        std::fs::write(&path, b"old").unwrap();
+        std::fs::write(&decoy, b"keep").unwrap();
+        // Same `\\?\` form that `self_replace_exe` passes in.
+        let path = path.canonicalize().unwrap();
+        // No sharing, so deleting fails like it does for a running executable.
+        let in_use = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+
+        windows_spawn_delete_helper(&path);
+        // Long enough that a helper retrying without a real delay has already
+        // used up all its rounds.
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(path.exists());
+        drop(in_use);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while path.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the helper never deleted {}",
+                path.display()
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(std::fs::read(decoy).unwrap(), b"keep");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_windows_remove_relocated_only_touches_own_leftovers() {
+        let dir = tempdir().unwrap();
+        let exe = dir.path().join("app.exe");
+        let leftovers = [
+            windows_temp_sibling(dir.path(), &exe, "relocated"),
+            dir.path().join(".app.12.34.__relocated__.exe"),
+        ];
+        let others = [
+            exe.clone(),
+            windows_temp_sibling(dir.path(), &exe, "incoming"),
+            dir.path().join(".other.12.34.__relocated__.exe"),
+            // Belongs to a sibling `app.beta.exe`.
+            dir.path().join(".app.beta.12.34.__relocated__.exe"),
+        ];
+        for path in leftovers.iter().chain(&others) {
+            std::fs::write(path, b"x").unwrap();
+        }
+
+        windows_remove_relocated(&exe);
+
+        for path in &leftovers {
+            assert!(!path.exists(), "{} should be gone", path.display());
+        }
+        for path in &others {
+            assert!(path.exists(), "{} should be kept", path.display());
+        }
     }
 
     #[test]
