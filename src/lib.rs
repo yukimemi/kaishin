@@ -605,17 +605,17 @@ fn windows_spawn_delete_helper(path: &Path) {
     use std::os::windows::process::CommandExt as _;
     use std::process::Stdio;
 
-    let p = path.display();
+    // - Delayed expansion inserts the path after cmd parses shell syntax.
+    //   Neither `%` nor `!` in the variable's value is expanded again.
     // - The `if` needs its own parentheses, or it swallows the `ping` and the
     //   loop spins without any delay.
     // - `ping -n 2` waits a second between its two echoes; `-n 1` returns at once.
-    let script = format!(
-        "for /L %i in (1,1,50) do (del /f /q \"{p}\" >nul 2>&1 & (if not exist \"{p}\" exit /b 0) & ping -n 2 127.0.0.1 >nul)"
-    );
+    let script = "for /L %i in (1,1,50) do (del /f /q \"!KAISHIN_DELETE_PATH!\" >nul 2>&1 & (if not exist \"!KAISHIN_DELETE_PATH!\" exit /b 0) & ping -n 2 127.0.0.1 >nul)";
     let _ = std::process::Command::new("cmd")
+        .env("KAISHIN_DELETE_PATH", path.as_os_str())
         // `raw_arg`, because `arg` escapes the inner quotes as `\"`, which cmd
         // doesn't understand. `/s` makes cmd strip exactly the outer pair.
-        .raw_arg(format!("/d /s /c \"{script}\""))
+        .raw_arg(format!("/d /s /v:on /c \"{script}\""))
         // cmd echoes every round of the loop, which would end up in this
         // program's output whenever that is redirected.
         .stdin(Stdio::null())
@@ -1495,12 +1495,16 @@ mod tests {
     fn test_windows_delete_helper_deletes_file_once_it_is_released() {
         use std::os::windows::fs::OpenOptionsExt as _;
 
-        let dir = tempfile::Builder::new()
-            .prefix("with space ")
-            .tempdir()
-            .unwrap();
-        let path = dir.path().join(".app.123.456.__relocated__.exe");
+        let dir = tempdir().unwrap();
+        let literal_dir = dir.path().join("%OS% !literal!");
+        let expanded_dir = dir.path().join("Windows_NT !literal!");
+        std::fs::create_dir(&literal_dir).unwrap();
+        std::fs::create_dir(&expanded_dir).unwrap();
+        let name = ".app.123.456.__relocated__.exe";
+        let path = literal_dir.join(name);
+        let decoy = expanded_dir.join(name);
         std::fs::write(&path, b"old").unwrap();
+        std::fs::write(&decoy, b"keep").unwrap();
         // Same `\\?\` form that `self_replace_exe` passes in.
         let path = path.canonicalize().unwrap();
         // No sharing, so deleting fails like it does for a running executable.
@@ -1526,6 +1530,7 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(100));
         }
+        assert_eq!(std::fs::read(decoy).unwrap(), b"keep");
     }
 
     #[cfg(windows)]
